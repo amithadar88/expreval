@@ -20,6 +20,14 @@ Two performance ideas are central to the design:
    collapsed into a single literal during parsing, so it is never recomputed at
    evaluation time.
 
+**Performance & concurrency reality.** The load-bearing optimization is the
+parse-once cache; constant folding is a secondary win. "Thread-safe" here means
+*correctness under concurrency* (no torn cache state, no shared mutation during
+evaluation) — **not** parallel speedup: under CPython's GIL, CPU-bound evaluation
+does not run in parallel across threads, so real horizontal scale comes from
+multiple processes/workers, each with its own warm cache. We deliberately avoid
+overclaiming raw single-process throughput.
+
 ## 2. Supported language
 
 ### Operators (by precedence, lowest to highest)
@@ -50,14 +58,42 @@ Bare identifiers (`x`, `my_var`), resolved against a caller-supplied dict at eva
 time.
 
 ### Functions
-Built-ins only: `abs`, `min`, `max`, `round`, `sqrt`, `pow`, `floor`, `ceil`.
-No user-registered custom functions (deliberately out of scope; see §8).
+Functions are resolved through a **name → callable registry** held by the `Engine`.
+
+- **Built-in defaults** (always present): `abs`, `min`, `max`, `round`, `sqrt`,
+  `pow`, `floor`, `ceil`.
+- **Caller-registered functions** — the host app may inject its own callables via
+  `Engine(functions={...})`. These satisfy the assignment's "defining and using
+  functions inside expressions": the platform/data-science team *defines* a function
+  once in Python, expressions *use* it by name. A registered name **must not collide
+  with a built-in** — the `Engine` raises `ValueError` on a clash. (Allowing overrides
+  would silently interact with constant folding, which folds built-in names using the
+  *built-in* implementation; rather than make folding registry-aware, we forbid the
+  clash. Overriding built-ins is deferred — see §8.)
+
+This is a registry, **not** new grammar — there is no `fn(x) -> …` lambda or `let`
+syntax inside the expression string (that reading is deferred; see §8). The expression
+language only *calls* functions by name; calls are `name(arg, …)` exactly as before, so
+the parser is unchanged.
+
+**Purity & folding:** only built-in defaults are assumed pure and therefore foldable at
+parse time. Caller-registered functions are never constant-folded (we cannot assume they
+are pure or referentially transparent), even with all-constant arguments — they run at
+evaluation time on every call. See §4.
 
 ### Strings
 - String literals.
 - `+` concatenates two strings.
 - `==` / `!=` compare strings.
 - No string functions, and no implicit string↔number coercion (`"a" + 1` is an error).
+
+### Truthiness & logical operators
+`and` / `or` follow Python semantics and **return one of their operands**, not a coerced
+boolean: `a and b` yields `a` when `a` is falsy, else `b`; `a or b` yields `a` when truthy,
+else `b`. So `3 and 4` → `4` and `0 or "x"` → `"x"`. Both short-circuit (the right operand
+is not evaluated when the left already decides the result). `not` always returns a real
+`bool`. Truthiness is Python's: `0`, `0.0`, `""`, `false`, and `null` are falsy; everything
+else is truthy. This is documented because it is a common source of "surprising" results.
 
 ## 3. Null / missing-variable semantics
 
@@ -90,11 +126,13 @@ Pipeline, each stage independently testable:
 3. **Constant folding** — a parse-time transformation that collapses any subtree whose
    operands are all literal constants into a single literal node. Covers:
    - Arithmetic / comparison / logical ops on constants (`2 + 3` → `5`).
-   - Built-in function calls with all-constant arguments (`max(2, 3)` → `3`).
+   - **Built-in** function calls with all-constant arguments (`max(2, 3)` → `3`).
+     Calls to **caller-registered** functions are never folded (purity not assumed),
+     even with constant args.
 
-   A subtree containing any variable reference is left unfolded. Folding must not change
-   results; folding errors (e.g. `1/0` on constants) surface as `ParseError` at fold
-   time.
+   A subtree containing any variable reference (or a non-built-in call) is left unfolded.
+   Folding must not change results; folding errors (e.g. `1/0` on constants) surface as
+   `ParseError` at fold time.
 4. **Cache** — maps the raw expression string → its constant-folded AST. See §5.
 5. **Evaluator** — walks the cached AST against the per-call `variables` dict and returns
    a value. Stateless with respect to the cache; never mutates shared state.
@@ -110,7 +148,10 @@ Pipeline, each stage independently testable:
   see below.
 - **Reads (cache hits):** performed directly against the live dict with **no lock**.
   Safe under CPython's GIL: a `dict.get` cannot observe a torn write from a concurrent
-  `dict.__setitem__`.
+  `dict.__setitem__`. *This lock-free read relies on the GIL.* On a free-threaded
+  (no-GIL, PEP 703 / 3.13+) build the read path would need a lock or a concurrent map;
+  we target standard CPython and state the assumption explicitly rather than silently
+  depending on it.
 - **Misses:** the expression is parsed and folded **outside any lock** (pure
   thread-local CPU work). A `threading.Lock` is then acquired only to (a) double-check
   whether another thread inserted the same key in the meantime, and if not (b) insert and
@@ -132,11 +173,14 @@ with no external synchronization required of the caller.
 A single entry point; caching is fully internal and automatic:
 
 ```python
-engine = Engine(cache_maxsize=1024)  # cache_maxsize optional
-result = engine.evaluate(expression: str, variables: dict) -> Any
+engine = Engine(cache_maxsize=1024, functions=None)  # both optional
+#   functions: optional dict[str, callable] merged over the built-in defaults
+result = engine.evaluate(expression: str, variables: dict | None = None) -> Any
+#   variables defaults to {} (every name then resolves as null/missing)
 ```
 
-Callers never see or manage the cache.
+Callers never see or manage the cache. The registry is fixed at construction time and
+read-only thereafter, so it needs no locking and is safe to share across threads.
 
 ## 7. Errors
 
@@ -145,16 +189,29 @@ Callers never see or manage the cache.
   reuse does not re-raise.
 - **`EvaluationError`** — runtime errors: null/missing variable used in arithmetic or
   ordering comparison, division by zero with a variable operand, type mismatches
-  (e.g. string + number), unknown function name, wrong function arity.
+  (e.g. string + number), unknown function name, wrong built-in arity. Any exception
+  raised *inside* a caller-registered function is caught and re-wrapped as an
+  `EvaluationError` naming the function, so a third-party callable cannot leak an
+  arbitrary exception type through the engine's public surface.
 
 Both derive from a common base exception so callers can catch broadly or specifically.
 
 ## 8. Out of scope (write-up "with more time")
 
-- User-registered custom functions (host app supplying its own callables).
+- **In-expression definitions** — `let x = … in …` value bindings and `fn(x) -> …`
+  lambdas *inside the expression string*. This is the most literal reading of "define
+  variables/functions inside expressions," but it turns the evaluator into a small
+  interpreter with lexical scope (an environment chain instead of a flat variable dict),
+  generalizes `Call` from a name to any callee expression, adds grammar, and disables
+  folding for bound subtrees. Out of scope for a tight 3-hour build; the registry (§2)
+  covers "define + use functions" at a fraction of the cost and better matches the
+  product (define-once, reuse across many computed-variable expressions).
 - String functions (`upper`, `lower`, `len`, `contains`, …) and string↔number coercion.
 - Strict-LRU recency (FIFO-ish approximate eviction used instead, to keep reads
   lock-free).
+- A compiled/closure-tree evaluator (collapse per-node `type()` dispatch into a tree of
+  pre-bound closures) for higher single-thread throughput — noted as the main "with more
+  time" performance lever beyond the cache.
 
 ## 9. Testing strategy
 
@@ -167,6 +224,10 @@ Pytest, covering:
   are not folded.
 - **Null semantics** — allowed paths (`== null`, ternary, `and`/`or`) vs error paths
   (null in arithmetic / ordering), with the error naming the variable.
+- **Functions** — built-in defaults (arity, type, null-arg rejection); caller-registered
+  functions callable from an expression; a user function overriding a built-in; a user
+  function raising surfaces as `EvaluationError`; a (non-pure) user function is *not*
+  constant-folded (called on every evaluation).
 - **Caching** — hit reuses the same AST object, miss inserts, eviction at `maxsize`.
 - **Concurrency** — many threads calling `evaluate()` with a mix of new and cached
   expressions, asserting no exceptions/corruption and correct results.

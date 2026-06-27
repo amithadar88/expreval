@@ -13,11 +13,11 @@
 - Python 3.9+ compatible. Standard library only for the engine (no third-party runtime deps). pytest allowed as a dev/test dependency.
 - Package name: `expreval`. Source under `expreval/`, tests under `tests/`.
 - Word operators `and` / `or` / `not` (not `&&` / `||` / `!`).
-- Built-in functions only, exactly: `abs`, `min`, `max`, `round`, `sqrt`, `pow`, `floor`, `ceil`. No user-registered functions.
+- Functions resolve through a per-`Engine` **name → callable registry**. Built-in defaults, always present: `abs`, `min`, `max`, `round`, `sqrt`, `pow`, `floor`, `ceil`. Callers may inject their own via `Engine(functions={...})` (this is how "defining functions" is supported — no in-expression `let`/`fn` grammar). A registered name **must not collide with a built-in** (Engine raises `ValueError`), so constant folding of built-in names stays sound. Only built-in defaults are foldable (assumed pure); caller-registered calls are never constant-folded.
 - Null semantics: missing variable == `null`; `null` allowed in `==`/`!=`/ternary-condition/`and`/`or`; `null` (or missing var) in arithmetic or ordering comparison (`< <= > >=`) raises `EvaluationError` naming the variable.
 - No implicit string↔number coercion; `+` concatenates two strings or adds two numbers, mixing raises `EvaluationError`.
 - Exceptions: `ExprError` (base), `ParseError` (lex/parse/fold-time), `EvaluationError` (runtime). All importable from `expreval`.
-- Public API: `Engine(cache_maxsize=1024)` and `engine.evaluate(expression: str, variables: dict | None = None) -> Any`.
+- Public API: `Engine(cache_maxsize=1024, functions: dict | None = None)` and `engine.evaluate(expression: str, variables: dict | None = None) -> Any`. The registry is built once at construction and read-only afterward (no locking needed).
 - Cache stores the constant-folded AST keyed by raw expression string; lock-free `dict.get` reads, `threading.Lock` only around miss-time double-check + insert + FIFO eviction.
 
 ---
@@ -30,9 +30,9 @@
 - `expreval/lexer.py` — `tokenize(expression: str) -> list[Token]`.
 - `expreval/ast_nodes.py` — AST node dataclasses (`Literal`, `Var`, `UnaryOp`, `BinaryOp`, `LogicalOp`, `Not`, `Ternary`, `Call`).
 - `expreval/parser.py` — `Parser` (recursive descent) → `parse(expression) -> Node`.
-- `expreval/builtins.py` — `BUILTINS` registry mapping name → (callable, arity-check).
+- `expreval/builtins.py` — `DEFAULT_FUNCTIONS` (data-driven table of validated built-ins), `make_user_function` (wraps a caller callable, re-raising its errors as `EvaluationError`), and `resolve(name, functions)`.
 - `expreval/folder.py` — `fold(node) -> Node` constant-folding pass.
-- `expreval/evaluator.py` — `evaluate_node(node, variables) -> Any` tree-walker.
+- `expreval/evaluator.py` — `evaluate_node(node, variables, functions=DEFAULT_FUNCTIONS) -> Any` tree-walker.
 - `expreval/engine.py` — `Engine` class with cache + `evaluate`.
 - `tests/` — one test file per module plus `test_engine.py` and `test_concurrency.py`.
 
@@ -244,6 +244,13 @@ def test_unterminated_string_raises():
 def test_unexpected_char_raises():
     with pytest.raises(ParseError, match="Unexpected character"):
         tokenize("2 @ 3")
+
+
+@pytest.mark.parametrize("bad", ["2.3.4", "3e", "1e+"])
+def test_malformed_number_raises_parse_error(bad):
+    # greedy number scan + float()/int() must surface as ParseError, not ValueError
+    with pytest.raises(ParseError, match="Invalid number"):
+        tokenize(bad)
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -299,7 +306,10 @@ def tokenize(expression: str) -> list[Token]:
                     is_float = True
                 j += 1
             text = expression[i:j]
-            value = float(text) if is_float else int(text)
+            try:
+                value = float(text) if is_float else int(text)
+            except ValueError:
+                raise ParseError(f"Invalid number {text!r} at position {i}")
             tokens.append(Token(T.NUMBER, value, i))
             i = j
             continue
@@ -344,7 +354,7 @@ def tokenize(expression: str) -> list[Token]:
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `python -m pytest tests/test_lexer.py -v`
-Expected: PASS (7 passed).
+Expected: PASS (10 passed — the 3 malformed-number cases are parametrized).
 
 - [ ] **Step 5: Commit**
 
@@ -371,7 +381,7 @@ git commit -m "feat: lexer for arithmetic, comparison, logical, literals, ternar
   - `LogicalOp(op: str, left: Node, right: Node)` — `op` in `{"and","or"}`.
   - `Not(operand: Node)`
   - `Ternary(cond: Node, then: Node, otherwise: Node)`
-  - `Call(name: str, args: list[Node])`
+  - `Call(name: str, args: tuple[Node, ...])` — a `tuple` (not a list) so nodes stay frozen/hashable.
   - `Node` is a `Union` type alias of the above.
 
 - [ ] **Step 1: Write the failing test**
@@ -393,7 +403,7 @@ def test_nested_structure_holds():
     node = Ternary(
         cond=BinaryOp(">", Var("x"), Literal(0)),
         then=Literal("pos"),
-        otherwise=Call("abs", [Var("x")]),
+        otherwise=Call("abs", (Var("x"),)),  # args is a tuple, not a list
     )
     assert node.cond.op == ">"
     assert node.otherwise.name == "abs"
@@ -464,14 +474,11 @@ class Call:
 Node = Union[Literal, Var, UnaryOp, BinaryOp, LogicalOp, Not, Ternary, Call]
 ```
 
-Note: `Call.args` is a `tuple` (not `list`) so nodes stay hashable/frozen. The parser must pass a tuple.
+Note: `Call.args` is a `tuple` (not `list`) so nodes stay hashable/frozen. The parser must pass a tuple, and tests must construct `Call` with a tuple (the Step 1 test already does).
 
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `python -m pytest tests/test_ast_nodes.py -v`
-Expected: FAIL — `test_nested_structure_holds` constructs `Call("abs", [Var("x")])` with a list. Update the test to use a tuple, then it passes.
-
-Replace `Call("abs", [Var("x")])` with `Call("abs", (Var("x"),))` in the test, rerun.
 Expected: PASS (2 passed).
 
 - [ ] **Step 5: Commit**
@@ -746,14 +753,20 @@ git commit -m "feat: recursive-descent parser with full precedence"
 
 **Interfaces:**
 - Consumes: `EvaluationError`.
-- Produces: `BUILTINS: dict[str, callable]` mapping name → a wrapper `callable(args: list) -> Any` that validates arity and arg types, raising `EvaluationError` on bad arity/null/type. Names: `abs`, `min`, `max`, `round`, `sqrt`, `pow`, `floor`, `ceil`. `min`/`max` accept 2+ numeric args; `round` accepts 1 or 2 args; others fixed arity. Any `None` (null) argument raises `EvaluationError`. Also `call_builtin(name: str, args: list) -> Any` that raises `EvaluationError` for unknown names.
+- Produces (all entries share one shape: `callable(args: list) -> Any`):
+  - `DEFAULT_FUNCTIONS: dict[str, callable]` — built-ins, built **once at import** from a data-driven `_SPECS` table of `(callable, min_arity, max_arity)`. A single `_validated` factory enforces arity + numeric/non-null args (no per-function boilerplate, no per-call closure allocation). Names/arities: `abs`/`sqrt`/`floor`/`ceil`=(1,1), `pow`=(2,2), `round`=(1,2), `min`/`max`=(2,None).
+  - `make_user_function(name, fn) -> callable` — wraps a caller-supplied `fn(*args)`, re-raising any non-`EvaluationError` exception it throws as `EvaluationError(name: ...)`. No arity/type pre-checks (the engine can't know a user function's signature).
+  - `resolve(name, functions) -> callable` — looks `name` up in the supplied registry, raising `EvaluationError("Unknown function ...")` on miss. Single resolution path shared by the evaluator and tests.
+  - `call_builtin(name, args)` — thin test convenience: `resolve(name, DEFAULT_FUNCTIONS)(args)`.
 
 - [ ] **Step 1: Write the failing test**
 
 ```python
 # tests/test_builtins.py
 import pytest
-from expreval.builtins import call_builtin
+from expreval.builtins import (
+    call_builtin, resolve, make_user_function, DEFAULT_FUNCTIONS,
+)
 from expreval.errors import EvaluationError
 
 
@@ -768,8 +781,9 @@ def test_basic_math():
 
 
 def test_round_one_and_two_args():
-    assert call_builtin("round", [2.345]) == 2
-    assert call_builtin("round", [2.345, 2]) == 2.35
+    # NB: avoid round(2.345, 2) — float repr makes it 2.34, not 2.35 (flaky).
+    assert call_builtin("round", [2.4]) == 2
+    assert call_builtin("round", [3.14159, 2]) == 3.14
 
 
 def test_unknown_function_raises():
@@ -778,9 +792,9 @@ def test_unknown_function_raises():
 
 
 def test_wrong_arity_raises():
-    with pytest.raises(EvaluationError, match="arg"):
+    with pytest.raises(EvaluationError, match="argument"):
         call_builtin("sqrt", [1, 2])
-    with pytest.raises(EvaluationError, match="arg"):
+    with pytest.raises(EvaluationError, match="argument"):
         call_builtin("min", [1])
 
 
@@ -792,6 +806,17 @@ def test_null_argument_raises():
 def test_non_numeric_argument_raises():
     with pytest.raises(EvaluationError, match="numeric"):
         call_builtin("abs", ["x"])
+
+
+def test_user_function_via_registry():
+    registry = {**DEFAULT_FUNCTIONS, "double": make_user_function("double", lambda x: x * 2)}
+    assert resolve("double", registry)([21]) == 42
+
+
+def test_user_function_exception_becomes_evaluation_error():
+    boom = make_user_function("boom", lambda: 1 / 0)
+    with pytest.raises(EvaluationError, match="boom"):
+        boom([])
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -807,86 +832,68 @@ import math
 from expreval.errors import EvaluationError
 
 
-def _check_numeric(name, args):
-    for a in args:
-        if a is None:
-            raise EvaluationError(f"{name}: argument is null")
-        if isinstance(a, bool) or not isinstance(a, (int, float)):
-            raise EvaluationError(f"{name}: argument must be numeric, got {a!r}")
-
-
-def _fixed(name, fn, arity):
+def _validated(name, fn, min_arity, max_arity):
+    """Build (once) a wrapper enforcing arity + numeric/non-null args."""
     def wrapper(args):
-        if len(args) != arity:
-            raise EvaluationError(
-                f"{name}: expected {arity} arg(s), got {len(args)}"
-            )
-        _check_numeric(name, args)
+        n = len(args)
+        if n < min_arity or (max_arity is not None and n > max_arity):
+            bound = min_arity if max_arity == min_arity else f"{min_arity}..{max_arity or '∞'}"
+            raise EvaluationError(f"{name}: wrong number of arguments (got {n}, expected {bound})")
+        for a in args:
+            if a is None:
+                raise EvaluationError(f"{name}: argument is null")
+            if isinstance(a, bool) or not isinstance(a, (int, float)):
+                raise EvaluationError(f"{name}: argument must be numeric, got {a!r}")
         return fn(*args)
     return wrapper
 
 
-def _abs(args):
-    return _fixed("abs", lambda x: abs(x), 1)(args)
+# (callable, min_arity, max_arity); max_arity None means variadic. fn(*args) splats,
+# so min(*[4,2,9]) == min(4,2,9) and round(*[x, 2]) == round(x, 2).
+_SPECS = {
+    "abs":   (abs, 1, 1),
+    "sqrt":  (math.sqrt, 1, 1),
+    "floor": (math.floor, 1, 1),
+    "ceil":  (math.ceil, 1, 1),
+    "pow":   (pow, 2, 2),
+    "round": (round, 1, 2),
+    "min":   (min, 2, None),
+    "max":   (max, 2, None),
+}
 
-
-def _sqrt(args):
-    return _fixed("sqrt", lambda x: math.sqrt(x), 1)(args)
-
-
-def _pow(args):
-    return _fixed("pow", lambda x, y: x ** y, 2)(args)
-
-
-def _floor(args):
-    return _fixed("floor", lambda x: math.floor(x), 1)(args)
-
-
-def _ceil(args):
-    return _fixed("ceil", lambda x: math.ceil(x), 1)(args)
-
-
-def _minmax(name, fn):
-    def wrapper(args):
-        if len(args) < 2:
-            raise EvaluationError(f"{name}: expected 2+ args, got {len(args)}")
-        _check_numeric(name, args)
-        return fn(args)
-    return wrapper
-
-
-def _round(args):
-    if len(args) not in (1, 2):
-        raise EvaluationError(f"round: expected 1 or 2 args, got {len(args)}")
-    _check_numeric("round", args)
-    if len(args) == 1:
-        return round(args[0])
-    return round(args[0], args[1])
-
-
-BUILTINS = {
-    "abs": _abs,
-    "sqrt": _sqrt,
-    "pow": _pow,
-    "floor": _floor,
-    "ceil": _ceil,
-    "min": _minmax("min", min),
-    "max": _minmax("max", max),
-    "round": _round,
+DEFAULT_FUNCTIONS = {
+    name: _validated(name, fn, lo, hi) for name, (fn, lo, hi) in _SPECS.items()
 }
 
 
-def call_builtin(name, args):
-    fn = BUILTINS.get(name)
+def make_user_function(name, fn):
+    """Wrap a caller callable so its failures surface as EvaluationError."""
+    def wrapper(args):
+        try:
+            return fn(*args)
+        except EvaluationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — contain third-party callables
+            raise EvaluationError(f"{name}: {exc}") from exc
+    return wrapper
+
+
+def resolve(name, functions):
+    fn = functions.get(name)
     if fn is None:
         raise EvaluationError(f"Unknown function {name!r}")
-    return fn(args)
+    return fn
+
+
+def call_builtin(name, args):
+    """Test convenience: resolve against the default registry and call."""
+    return resolve(name, DEFAULT_FUNCTIONS)(args)
 ```
 
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `python -m pytest tests/test_builtins.py -v`
-Expected: PASS (6 passed).
+Expected: PASS (8 passed).
 
 - [ ] **Step 5: Commit**
 
@@ -904,15 +911,15 @@ git commit -m "feat: built-in math functions with arity and type checks"
 - Test: `tests/test_evaluator.py`
 
 **Interfaces:**
-- Consumes: all AST nodes; `call_builtin` from `expreval/builtins.py`; `EvaluationError`.
-- Produces: `evaluate_node(node: Node, variables: dict) -> Any`. Semantics:
+- Consumes: all AST nodes; `DEFAULT_FUNCTIONS`, `resolve` from `expreval/builtins.py`; `EvaluationError`.
+- Produces: `evaluate_node(node: Node, variables: dict, functions: dict = DEFAULT_FUNCTIONS) -> Any`. `functions` defaults to the built-ins so the folder and unit tests can call it with two args; the `Engine` passes its merged per-instance registry. `functions` is threaded through **every** recursive call. Semantics:
   - `Literal` → its value. `Var` → `variables.get(name)` (missing → `None`).
   - Arithmetic `+ - * /`: operands must be non-null numbers (or two strings for `+`); null/missing operand raises `EvaluationError` naming the variable if known; `/` by zero raises `EvaluationError`. No bool-as-number (treat `bool` operands to arithmetic as error to avoid `True+1==2` surprises).
   - Ordering `< <= > >=`: null operand raises `EvaluationError`; otherwise Python comparison (numbers, or strings).
   - Equality `== !=`: total — any operands including null compare without error.
   - `and`/`or`: short-circuit, Python truthiness; `not`: logical negation.
   - `Ternary`: eval `cond` for truthiness, then one branch.
-  - `Call`: eval args then `call_builtin`.
+  - `Call`: eval args then `resolve(name, functions)(args)` — unknown name → `EvaluationError`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1004,7 +1011,7 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'expreval.evaluator'`.
 from expreval.ast_nodes import (
     Literal, Var, UnaryOp, BinaryOp, LogicalOp, Not, Ternary, Call,
 )
-from expreval.builtins import call_builtin
+from expreval.builtins import DEFAULT_FUNCTIONS, resolve
 from expreval.errors import EvaluationError
 
 _ORDER = {
@@ -1030,7 +1037,7 @@ def _require_non_null(value, node):
     return value
 
 
-def evaluate_node(node, variables):
+def evaluate_node(node, variables, functions=DEFAULT_FUNCTIONS):
     t = type(node)
 
     if t is Literal:
@@ -1040,35 +1047,35 @@ def evaluate_node(node, variables):
         return variables.get(node.name)
 
     if t is UnaryOp:  # only "-"
-        val = evaluate_node(node.operand, variables)
+        val = evaluate_node(node.operand, variables, functions)
         _require_non_null(val, node.operand)
         if not _is_number(val):
             raise EvaluationError(f"unary '-' requires a number, got {val!r}")
         return -val
 
     if t is Not:
-        return not evaluate_node(node.operand, variables)
+        return not evaluate_node(node.operand, variables, functions)
 
     if t is LogicalOp:
-        left = evaluate_node(node.left, variables)
+        left = evaluate_node(node.left, variables, functions)
         if node.op == "and":
-            return evaluate_node(node.right, variables) if left else left
+            return evaluate_node(node.right, variables, functions) if left else left
         else:  # or
-            return left if left else evaluate_node(node.right, variables)
+            return left if left else evaluate_node(node.right, variables, functions)
 
     if t is Ternary:
-        cond = evaluate_node(node.cond, variables)
-        return (evaluate_node(node.then, variables) if cond
-                else evaluate_node(node.otherwise, variables))
+        cond = evaluate_node(node.cond, variables, functions)
+        return (evaluate_node(node.then, variables, functions) if cond
+                else evaluate_node(node.otherwise, variables, functions))
 
     if t is Call:
-        args = [evaluate_node(a, variables) for a in node.args]
-        return call_builtin(node.name, args)
+        args = [evaluate_node(a, variables, functions) for a in node.args]
+        return resolve(node.name, functions)(args)
 
     if t is BinaryOp:
         op = node.op
-        left = evaluate_node(node.left, variables)
-        right = evaluate_node(node.right, variables)
+        left = evaluate_node(node.left, variables, functions)
+        right = evaluate_node(node.right, variables, functions)
 
         if op == "==":
             return left == right
@@ -1131,8 +1138,8 @@ git commit -m "feat: tree-walking evaluator with null and type semantics"
 - Test: `tests/test_folder.py`
 
 **Interfaces:**
-- Consumes: all AST nodes; `evaluate_node` from `expreval/evaluator.py`; `EvaluationError`, `ParseError`.
-- Produces: `fold(node: Node) -> Node`. Bottom-up: recursively fold children; if a node (after folding children) contains only `Literal` descendants in the positions that matter, evaluate that subtree with empty variables and replace it with `Literal(result)`. A subtree containing any `Var` is not folded. `and`/`or`/`Ternary` may partially fold (fold children even when not collapsible). If evaluating a constant subtree raises `EvaluationError` (e.g. `1/0`, `"a"+1`), re-raise as `ParseError` (the error is statically determinable). `Var` and `Call` containing a `Var` are never collapsed; `Call` with all-literal args IS folded (e.g. `max(2,3)` → `Literal(3)`).
+- Consumes: all AST nodes; `evaluate_node`, `DEFAULT_FUNCTIONS` from `expreval`'s evaluator/builtins; `EvaluationError`, `ParseError`.
+- Produces: `fold(node: Node) -> Node`. Bottom-up: recursively fold children; if a node (after folding children) contains only `Literal` descendants in the positions that matter, evaluate that subtree with empty variables and replace it with `Literal(result)`. A subtree containing any `Var` is not folded. `and`/`or`/`Ternary` may partially fold (fold children even when not collapsible). If evaluating a constant subtree raises `EvaluationError` (e.g. `1/0`, `"a"+1`), re-raise as `ParseError` (the error is statically determinable). A `Call` is folded **only if** all args are `Literal` **and** the name is in `DEFAULT_FUNCTIONS` (a built-in, assumed pure): `max(2,3)` → `Literal(3)`. A call to a caller-registered name (or one with a `Var` arg) is left as a `Call` and runs every evaluation — the folder has no access to the per-engine registry by design, which also guarantees user functions are never folded.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1185,6 +1192,12 @@ def test_constant_type_error_becomes_parse_error():
 
 def test_ternary_with_constant_cond_folds_whole():
     assert fold(parse("2 > 1 ? 10 : 20")) == Literal(10)
+
+
+def test_non_builtin_call_with_constant_args_is_not_folded():
+    # 'custom' is not a built-in; even with all-constant args it must stay a Call
+    # (the folder can't assume a caller-registered function is pure).
+    assert fold(parse("custom(2, 3)")) == Call("custom", (Literal(2), Literal(3)))
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -1200,6 +1213,7 @@ from expreval.ast_nodes import (
     Literal, Var, UnaryOp, BinaryOp, LogicalOp, Not, Ternary, Call,
 )
 from expreval.evaluator import evaluate_node
+from expreval.builtins import DEFAULT_FUNCTIONS
 from expreval.errors import EvaluationError, ParseError
 
 _EMPTY: dict = {}
@@ -1256,7 +1270,8 @@ def fold(node):
     if t is Call:
         args = tuple(fold(a) for a in node.args)
         rebuilt = Call(node.name, args)
-        if all(isinstance(a, Literal) for a in args):
+        # Only built-ins are assumed pure and therefore foldable.
+        if node.name in DEFAULT_FUNCTIONS and all(isinstance(a, Literal) for a in args):
             return _as_literal(rebuilt)
         return rebuilt
 
@@ -1266,7 +1281,7 @@ def fold(node):
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `python -m pytest tests/test_folder.py -v`
-Expected: PASS (9 passed).
+Expected: PASS (10 passed).
 
 - [ ] **Step 5: Commit**
 
@@ -1285,8 +1300,8 @@ git commit -m "feat: constant-folding pass over the AST"
 - Test: `tests/test_engine.py`
 
 **Interfaces:**
-- Consumes: `parse` from `expreval/parser.py`; `fold` from `expreval/folder.py`; `evaluate_node` from `expreval/evaluator.py`; `threading`.
-- Produces: `Engine(cache_maxsize: int = 1024)` with `evaluate(expression: str, variables: dict | None = None) -> Any`. Internals: `self._cache: dict[str, Node]`, `self._lock = threading.Lock()`. `evaluate` does a lock-free `self._cache.get(expression)`; on miss, parse+fold outside the lock, then under the lock double-check and insert, evicting the oldest (first) key if over `cache_maxsize`. Also expose `cache_size` property and `clear_cache()` for tests/ops.
+- Consumes: `parse` from `expreval/parser.py`; `fold` from `expreval/folder.py`; `evaluate_node` from `expreval/evaluator.py`; `DEFAULT_FUNCTIONS`, `make_user_function` from `expreval/builtins.py`; `threading`.
+- Produces: `Engine(cache_maxsize: int = 1024, functions: dict | None = None)` with `evaluate(expression: str, variables: dict | None = None) -> Any`. Internals: `self._cache: dict[str, Node]`, `self._lock = threading.Lock()`, `self._functions` = `DEFAULT_FUNCTIONS` plus wrapped caller functions (raising `ValueError` if a caller name collides with a built-in). `evaluate` does a lock-free `self._cache.get(expression)`; on miss, parse+fold outside the lock, then under the lock double-check and insert, evicting the oldest (first) key if over `cache_maxsize`; finally `evaluate_node(tree, variables, self._functions)`. Also expose `cache_size` property and `clear_cache()` for tests/ops.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1347,6 +1362,35 @@ def test_clear_cache():
     e.evaluate("1 + 1", {})
     e.clear_cache()
     assert e.cache_size == 0
+
+
+def test_caller_registered_function():
+    e = Engine(functions={"double": lambda x: x * 2})
+    assert e.evaluate("double(a) + 1", {"a": 20}) == 41
+
+
+def test_unknown_function_is_evaluation_error():
+    e = Engine()
+    with pytest.raises(EvaluationError):
+        e.evaluate("nope(1)", {})
+
+
+def test_cannot_override_builtin():
+    with pytest.raises(ValueError, match="built-in"):
+        Engine(functions={"max": lambda *a: 0})
+
+
+def test_user_function_runs_every_eval_not_folded():
+    calls = {"n": 0}
+
+    def tick():
+        calls["n"] += 1
+        return calls["n"]
+
+    e = Engine(functions={"tick": tick})
+    assert e.evaluate("tick() + 0", {}) == 1
+    assert e.evaluate("tick() + 0", {}) == 2  # AST cached, but tick re-runs each eval
+    assert calls["n"] == 2
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -1364,15 +1408,23 @@ from typing import Any, Optional
 from expreval.parser import parse
 from expreval.folder import fold
 from expreval.evaluator import evaluate_node
+from expreval.builtins import DEFAULT_FUNCTIONS, make_user_function
 
 
 class Engine:
-    def __init__(self, cache_maxsize: int = 1024):
+    def __init__(self, cache_maxsize: int = 1024, functions: Optional[dict] = None):
         if cache_maxsize < 1:
             raise ValueError("cache_maxsize must be >= 1")
         self._cache: dict = {}
         self._lock = threading.Lock()
         self._maxsize = cache_maxsize
+        # Built-ins + caller functions; collisions with built-ins are rejected so
+        # constant folding of built-in names stays sound.
+        self._functions = dict(DEFAULT_FUNCTIONS)
+        for name, fn in (functions or {}).items():
+            if name in DEFAULT_FUNCTIONS:
+                raise ValueError(f"cannot override built-in function {name!r}")
+            self._functions[name] = make_user_function(name, fn)
 
     def evaluate(self, expression: str, variables: Optional[dict] = None) -> Any:
         if variables is None:
@@ -1390,7 +1442,7 @@ class Engine:
                         # evict oldest by insertion order (FIFO)
                         oldest = next(iter(self._cache))
                         del self._cache[oldest]
-        return evaluate_node(tree, variables)
+        return evaluate_node(tree, variables, self._functions)
 
     @property
     def cache_size(self) -> int:
@@ -1412,7 +1464,7 @@ __all__ = ["Engine", "ExprError", "ParseError", "EvaluationError"]
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `python -m pytest tests/test_engine.py -v`
-Expected: PASS (8 passed).
+Expected: PASS (12 passed).
 
 - [ ] **Step 5: Commit**
 
@@ -1486,12 +1538,13 @@ Expected: ALL tests pass across every module.
 
 Run:
 ```bash
-python -c "from expreval import Engine; e=Engine(); print(e.evaluate(\"x > 0 ? 'pos' : 'neg'\", {'x': 5})); print(e.evaluate('max(2,3) + sqrt(16)'))"
+python -c "from expreval import Engine; e=Engine(functions={'double': lambda x: x*2}); print(e.evaluate(\"x > 0 ? 'pos' : 'neg'\", {'x': 5})); print(e.evaluate('max(2,3) + sqrt(16)')); print(e.evaluate('double(a) + 1', {'a': 20}))"
 ```
 Expected output:
 ```
 pos
 7.0
+41
 ```
 
 - [ ] **Step 5: Commit**
@@ -1516,14 +1569,14 @@ git commit -m "test: concurrency stress test for thread-safe caching"
 
 - [ ] **Step 1: Write `README.md`**
 
-Cover: install (`pip install -e .`), quickstart with `Engine().evaluate(...)`, supported operators/precedence table, literals, built-in functions list, null semantics, thread-safety note, caching/constant-folding explanation, error types. Use real runnable examples that match the implemented behavior.
+Cover: install (`pip install -e .`), quickstart with `Engine().evaluate(...)`, supported operators/precedence table, literals, built-in functions list, **registering caller functions** (`Engine(functions={...})`, with the no-override-of-built-ins rule), null semantics, **logical-operator return-value semantics** (`and`/`or` return an operand, not a coerced bool), thread-safety note (and the GIL caveat — correctness, not parallel speedup), caching/constant-folding explanation (only built-ins are folded), error types. Use real runnable examples that match the implemented behavior.
 
 - [ ] **Step 2: Write `WRITEUP.md` (≤1 page)**
 
 Sections:
 - **Approach** — pipeline (lexer → parser → folder → cache → evaluator), why recursive descent, why cache the folded AST.
-- **Human vs AI decisions** — human: language (Python), null-error-vs-silent-0 semantics, lock-free-read caching design, built-ins-only scope, FIFO-approximate eviction. AI: boilerplate, test scaffolding, parser precedence implementation.
-- **Vague points decided** — null/undefined handling (missing == null, error on use in math/ordering), string scope (literals + concat + equality), no custom functions.
+- **Human vs AI decisions** — human: language (Python), null-error-vs-silent-0 semantics, lock-free-read caching design (and the explicit GIL assumption — thread-safety = correctness, not parallel throughput; real scale is multi-process), the **function registry** as the reading of "define functions" (vs. in-expression `let`/`fn` lambdas, deliberately deferred), forbidding built-in overrides to keep folding sound, FIFO-approximate eviction. AI: boilerplate, test scaffolding, parser precedence implementation.
+- **Vague points decided** — null/undefined handling (missing == null, error on use in math/ordering); string scope (literals + concat + equality); "define and use variables inside expressions" = caller-supplied dict (each expression *is* a computed-variable definition); "define and use functions inside expressions" = caller-registered function registry, not in-expression lambda syntax (the literal `let`/`fn` reading is noted as "with more time", with its scope-chain/grammar cost); `and`/`or` return operands (Python truthiness).
 - **Library description** — how to use it, what it supports.
 
 - [ ] **Step 3: Write `DESIGN_ANSWER.md` (≤½ page)**
@@ -1545,7 +1598,8 @@ git commit -m "docs: README, approach write-up, and design-answer proposal"
 
 ## Self-Review (completed during planning)
 
-- **Spec coverage:** arithmetic/parens/var lookup (T4,T6) ✓; common math ops (T5) ✓; booleans + ternary + and/or/not (T4,T6) ✓; strings (T4,T6) ✓; define/use variables (T6 — variables supplied per-call; expression-level `let` not in spec, omitted intentionally) ✓; functions (T5) ✓; thread-safe (T8,T9) ✓; null/undefined throughout (T6) ✓; parse-once cache (T8) ✓; constant folding (T7) ✓; write-ups + design answer (T10) ✓.
+- **Spec coverage:** arithmetic/parens/var lookup (T4,T6) ✓; common math ops (T5) ✓; booleans + ternary + and/or/not (T4,T6) ✓; strings (T4,T6) ✓; define/use variables (T6 — variables supplied per-call; expression-level `let` deferred) ✓; define/use functions (T5 built-ins + T8 caller registry; in-expression `fn`/`let` lambdas deferred) ✓; thread-safe (T8,T9) ✓; null/undefined throughout (T6) ✓; parse-once cache (T8) ✓; constant folding (T7, built-ins only) ✓; write-ups + design answer (T10) ✓.
 - **Placeholder scan:** no TBD/TODO; all code blocks complete.
-- **Type consistency:** `Call.args` is a `tuple` everywhere (T3 nodes, T4 parser, T7 folder); `evaluate_node(node, variables)`, `fold(node)`, `parse(expression)`, `call_builtin(name, args)` signatures consistent across consuming tasks.
-- **Note on `Var` variable-definition:** the spec's "define and use variables inside expressions" is satisfied by caller-supplied variables; an in-expression assignment/`let` syntax was considered and intentionally excluded as out of scope (not in the operator list, adds grammar complexity). Called out in WRITEUP.
+- **Type consistency:** `Call.args` is a `tuple` everywhere (T3 nodes, T4 parser, T7 folder); `evaluate_node(node, variables, functions=DEFAULT_FUNCTIONS)` (T6) is threaded through the folder (two-arg call uses the default, T7) and the Engine (passes its merged registry, T8); `fold(node)`, `parse(expression)`, `resolve(name, functions)`/`call_builtin(name, args)` signatures consistent across consuming tasks.
+- **Registry soundness:** only `DEFAULT_FUNCTIONS` are folded (T7); the Engine forbids caller names that collide with built-ins (T8), so a folded built-in call can never disagree with the live registry. User functions are wrapped so their exceptions surface as `EvaluationError`.
+- **Note on "define variables/functions inside expressions":** satisfied by caller-supplied variables and a caller-injected function registry respectively. In-expression `let`/`fn` syntax (the most literal reading) was considered and deferred — it requires a lexical-scope environment chain and grammar/`Call` changes, against the 3h/KISS budget. Called out in WRITEUP and spec §8.

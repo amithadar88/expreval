@@ -1,80 +1,76 @@
-# expreval — Write-up
+# expreval write-up
 
-## Approach
+## How I approached it
 
-A classic, staged interpreter pipeline, each stage independently testable:
+I built this with Claude Code, using the superpowers plugin, which pushes you to brainstorm
+and plan before any code gets written, and I worked through it in stages rather than asking
+for everything at once.
 
-**Lexer → recursive-descent Parser → constant-folding pass → AST cache → tree-walking Evaluator.**
+I started from the assignment PDF and told Claude to build it with me, and to stop and ask
+whenever something was unclear instead of guessing. I came in with two ideas I wanted in the
+engine: read each expression once and reuse it, instead of re-reading it every single time,
+and do the easy math up front (turn something like 2 + 3 into 5 while reading the
+expression, so it isn't worked out again on every run).
 
-`Engine.evaluate(expr, variables)` looks the expression up in a cache; on a miss
-it lexes, parses, and constant-folds once, stores the folded AST, then walks that
-AST against the per-call `variables`.
+From there the flow was: brainstorm the vague parts of the assignment and settle them one at
+a time, write a short design document and a step-by-step build plan, review both, then build
+it piece by piece with a test for each piece. Keeping it simple was a rule I kept repeating:
+don't over-build, don't repeat code, give each part one job.
 
-- **Recursive descent** was chosen over a parser generator because the grammar is
-  small and the precedence ladder maps directly to one function per level —
-  readable, dependency-free, and easy to test.
-- **Cache the folded AST, not results.** The same expression is evaluated against
-  different variables every call, so results aren't reusable — but the parsed tree
-  is. This "parse once, evaluate many" cache is the load-bearing optimization for
-  the "millions of evaluations of similar expressions" target. Constant folding
-  (`2 + 3 * 4` → `14`, `max(2,3)` → `3`) is a secondary win layered on top.
-- **Lock-free reads.** Cache hits read a plain `dict` with no lock (safe under the
-  GIL); a short `threading.Lock` is taken only to insert a freshly parsed tree and
-  evict (FIFO) when over capacity. Parsing/evaluation never hold the lock.
+## What I decided vs what Claude did
 
-## Human vs AI decisions
+I made the calls about direction and behavior. I picked Python. I brought the two
+performance ideas above, and we talked through the general plan for reusing expressions,
+including the simple rule that when it fills up it throws out the oldest one to make room. I
+decided how missing and empty values should behave (more on that below). For "define and
+use functions" we went with the simple version: you hand the engine your own functions by
+name and use them inside any expression. I also chose to keep the word forms and / or / not
+rather than symbols, and to not treat true and false as numbers.
 
-**Human (judgment / design):**
-- **Language:** Python.
-- **Null semantics** — missing var == `null`; usable in `==`/`!=`/ternary/`and`/`or`,
-  but a *loud, named* `EvaluationError` when used in arithmetic or ordering. The
-  deliberate opposite of silent coercion to `0`.
-- **Caching design** — lock-free reads + brief lock on miss; FIFO-approximate
-  eviction instead of strict LRU (LRU would mutate shared state on every read,
-  forcing a lock on the hot path).
-- **The GIL assumption** — "thread-safe" = correctness, not parallel throughput;
-  real scale is multi-process. Stated explicitly rather than implied.
-- **"Define functions" = a function registry** (`Engine(functions={...})`) rather
-  than in-expression `let`/`fn` lambda syntax — see below.
-- **Forbidding built-in overrides** so constant folding of built-in names stays
-  sound (folding assumes built-in semantics).
+One place I'm glad I pushed back was making it safe to run from many threads at once. Claude
+first gave me a fairly involved version that rebuilt the whole set of saved expressions and
+swapped it out every time a new one was added. I asked why it had to be that complicated,
+and it turned out that with the way Python works it doesn't need to be: we keep one shared
+set, let every thread read it freely without waiting, and only pause for a moment when a
+genuinely new expression has to be added. Same speed, far fewer moving parts.
 
-**AI (execution under that direction):** boilerplate (dataclasses, token/enum
-tables), the per-precedence-level parser methods, test scaffolding, and turning
-the design into a step-by-step TDD plan.
+Claude did the actual building and the technical detail underneath those calls: the code
+that reads and runs an expression, the exact way the saving and reuse works, the math and
+text handling, and the tests. At each fork it laid out the options and trade-offs, and I
+picked.
 
-## Vague points, and how they were decided
+## The vague parts, and what I chose
 
-- **"Null and undefined handled throughout"** — missing == `null`; allowed in
-  equality/ternary/logical; error (naming the variable) in arithmetic/ordering.
-- **String scope** — literals, `+` concatenation, `==`/`!=`. No string functions,
-  no implicit string↔number coercion (`"a" + 1` is an error).
-- **"Define and use variables inside expressions"** — caller-supplied `variables`
-  dict. Each expression *is itself* a computed-variable definition; the host app
-  composes them.
-- **"Define and use functions inside expressions"** — read as a caller-registered
-  **function registry**: define once in Python, call by name from expressions.
-  This matches the product (define-once, reuse across many expressions) at a
-  fraction of the cost. The most literal reading — in-expression `let x = … in …`
-  and `fn(x) -> …` lambdas — was considered and **deferred**: it turns the
-  evaluator into a small interpreter with a lexical-scope environment chain,
-  generalizes `Call` from a name to any callee, adds grammar, and disables folding
-  for bound subtrees — too much for a tight build.
-- **`and`/`or` return an operand** (Python truthiness), not a coerced bool;
-  documented because it surprises people.
+A few requirements were left open on purpose, so here is what I settled on.
 
-## Library description
+Missing and empty values: if a variable isn't provided, it counts as empty. You can check
+whether it's empty, and use it if possible. 
+But if you try to do math with it, you get a clear error that tells you which variable was missing. 
+I did this on purpose. The alternative, quietly treating a missing value as 0, 
+is exactly the kind of thing that hides bugs for weeks.
+
+Strings handling: you can write text, join two pieces with +, and check whether two are
+equal. I left out anything fancier, and mixing text with numbers (like "a" + 1) is an error
+rather than a silent guess.
+
+Functions: you give the engine your own functions once, by name, and use them inside any
+expression.
+
+## Using the library
 
 `pip install -e .`, then:
 
 ```python
 from expreval import Engine
+
 e = Engine(functions={"double": lambda x: x * 2})
-e.evaluate("x > 0 ? double(x) : 0", {"x": 5})   # -> 10
+e.evaluate("x > 0 ? double(x) : 0", {"x": 5})                          # 10
+e.evaluate('first + " " + last', {"first": "ada", "last": "lovelace"}) # "ada lovelace"
+e.evaluate("score == null ? 0 : score", {})                           # 0
 ```
 
-Supports arithmetic, comparison, logical (`and`/`or`/`not`), ternary, strings,
-booleans, null, and built-in + caller-registered functions. Thread-safe,
-auto-caching, with constant folding. Errors are `ParseError` (syntax / constant
-errors) and `EvaluationError` (runtime), both under `ExprError`. See `README.md`
-for the full reference.
+It supports arithmetic, comparisons, the logical words and/or/not, an if/else (ternary),
+text, true/false, empty values, and both built-in and your own functions. It is safe to
+call from many threads at once and reuses parsed expressions automatically. Mistakes come
+back as ParseError for a bad expression and EvaluationError for a problem while running,
+both under one ExprError type. The README has the full reference.
