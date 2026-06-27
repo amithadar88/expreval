@@ -1,3 +1,4 @@
+import logging
 import threading
 from typing import Any, Optional
 
@@ -5,6 +6,8 @@ from expreval.parser import parse
 from expreval.folder import fold
 from expreval.evaluator import evaluate_node
 from expreval.builtins import DEFAULT_FUNCTIONS, make_user_function
+
+log = logging.getLogger(__name__)  # silent by default; enable via logging config
 
 
 class Engine:
@@ -27,6 +30,7 @@ class Engine:
             variables = {}
         tree = self._cache.get(expression)        # lock-free read (cache hit)
         if tree is None:
+            log.debug("cache MISS %r (parsing + folding)", expression)
             tree = fold(parse(expression))         # parse+fold outside the lock
             with self._lock:
                 existing = self._cache.get(expression)
@@ -38,7 +42,12 @@ class Engine:
                         # evict oldest by insertion order (FIFO)
                         oldest = next(iter(self._cache))
                         del self._cache[oldest]
-        return evaluate_node(tree, variables, self._functions)
+                        log.debug("cache EVICT %r (over maxsize=%d)", oldest, self._maxsize)
+        else:
+            log.debug("cache HIT  %r", expression)
+        result = evaluate_node(tree, variables, self._functions)
+        log.debug("evaluate   %r vars=%r -> %r", expression, variables, result)
+        return result
 
     @property
     def cache_size(self) -> int:

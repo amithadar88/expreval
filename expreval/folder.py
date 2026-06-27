@@ -5,6 +5,10 @@ from expreval.evaluator import evaluate_node
 from expreval.builtins import DEFAULT_FUNCTIONS
 from expreval.errors import EvaluationError, ParseError
 
+import logging
+
+log = logging.getLogger(__name__)  # silent by default; enable via logging config
+
 _EMPTY: dict = {}
 
 
@@ -12,9 +16,11 @@ def _as_literal(node):
     """Evaluate a fully-constant node to a Literal, turning runtime errors
     into ParseErrors since they are statically determinable."""
     try:
-        return Literal(evaluate_node(node, _EMPTY))
+        lit = Literal(evaluate_node(node, _EMPTY))
     except EvaluationError as e:
         raise ParseError(str(e)) from e
+    log.debug("constant-fold %r -> %r", node, lit.value)
+    return lit
 
 
 def fold(node):
