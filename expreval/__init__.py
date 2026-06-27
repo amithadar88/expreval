@@ -1,3 +1,4 @@
 from expreval.errors import ExprError, ParseError, EvaluationError
+from expreval.engine import Engine
 
-__all__ = ["ExprError", "ParseError", "EvaluationError"]
+__all__ = ["Engine", "ExprError", "ParseError", "EvaluationError"]
